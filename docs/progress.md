@@ -22,3 +22,22 @@ Reviewed the assertions against the CLI’s JSON. Without settings, capture was 
 **Provider-backed check:** **not run**. M0 verified installation and import of the optional provider integration.
 
 **Next step ID:** M1.1.
+
+## M1.1 · Deterministic example tools
+
+Verified on `m1/example-agent` from `main` at `b013497`. The tools run directly through LangChain with a fixed in-memory catalog. An exact match returns a fresh record, a missing key returns `None`, and `fail_demo` raises `DemoToolError`.
+
+Added `examples/toy_agent/tools.py`, the independent expected record in `tests/fixtures/lookup_alpha.json`, and direct tool tests in `tests/unit/test_toy_tools.py`. Updated `pyproject.toml` so pytest can import the checkout's example, and recorded verification in `docs/progress.md`.
+
+Ran these checks on macOS in a temporary environment with `UV_LOCKED=true` and `UV_OFFLINE=true`.
+
+| Command | Observed result |
+|---|---|
+| `uv sync --locked --group dev --quiet` | Installed the locked project and development dependencies offline. |
+| `uv run pytest -q tests/unit/test_toy_tools.py` | 8 passed, covering the fixture record, isolation from caller edits, two missing keys, three sums, invalid input, and the exact failure type and message. |
+| `uv run pytest -q` | 11 passed, including the three M0 configuration tests. |
+| `uv run ruff check .` | All checks passed. |
+| `uv run ruff format --check .` | 18 files already formatted. |
+| `uv run python -c 'from examples.toy_agent.tools import add_numbers; print(add_numbers.invoke({"a": 2, "b": 3}))'` | Printed `5` and exited successfully. |
+
+All M1.1 offline checks passed. Provider-backed check **not run**. The developer approved the local M1.1 commit on 2026-12-01. The next step ID is **M1.2**.

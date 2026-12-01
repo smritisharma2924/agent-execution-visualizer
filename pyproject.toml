@@ -32,6 +32,9 @@ build-backend = "uv_build"
 # Copying keeps the editable install's .pth file visible to Python on macOS.
 link-mode = "copy"
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 88
