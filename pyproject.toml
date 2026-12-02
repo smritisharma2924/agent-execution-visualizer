@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-live = ["langchain-openai"]
+live = ["langchain-google-genai"]
 
 [dependency-groups]
 dev = ["pytest", "ruff"]

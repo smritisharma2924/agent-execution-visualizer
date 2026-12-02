@@ -1,0 +1,168 @@
+"""Verify the example CLI without contacting a provider."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import httpx2
+import pytest
+from langchain_core.exceptions import (
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelInvalidRequestError,
+    ModelNotFoundError,
+    ModelPermissionDeniedError,
+    ModelRateLimitError,
+)
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphRecursionError
+
+from examples.toy_agent import run
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    ("args", "status", "expected"),
+    [
+        (["--help"], 0, "--scenario"),
+        ([], 2, "--mode"),
+        (["--mode", "scripted"], 2, "M1.3"),
+        (["--mode", "scripted", "--scenario", "failure"], 2, "M1.4"),
+        (["--mode", "live", "--scenario", "slow"], 2, "M1.4"),
+        (["--mode", "live"], 1, "AGENT_MODEL"),
+    ],
+)
+def test_module_entry_point(tmp_path, args, status, expected):
+    result = subprocess.run(
+        [sys.executable, "-m", "examples.toy_agent.run", *args],
+        check=False,
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(ROOT), "PATH": os.defpath},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == status
+    assert expected in (result.stdout if status == 0 else result.stderr)
+
+
+def test_live_configuration(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "AGENT_MODEL=google_genai:file-model\nGOOGLE_API_KEY=fixture\n"
+    )
+    monkeypatch.setenv("AGENT_MODEL", "google_genai:shell-model")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    constructor = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_google_genai",
+        SimpleNamespace(ChatGoogleGenerativeAI=constructor),
+    )
+    assert run.load_live_model() is constructor.return_value
+    constructor.assert_called_once_with(
+        model="shell-model", api_key="fixture", vertexai=False, max_retries=1
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "expected"),
+    [
+        ("other:private-text", "private-key", "AGENT_MODEL"),
+        ("google_genai:", "private-key", "AGENT_MODEL"),
+        ("google_genai:demo", "", "GOOGLE_API_KEY"),
+        ("google_genai:demo", "private-key", "--extra live"),
+    ],
+)
+def test_setup_errors_are_safe(tmp_path, monkeypatch, capsys, model, key, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENT_MODEL", model)
+    monkeypatch.setenv("GOOGLE_API_KEY", key)
+    monkeypatch.setitem(sys.modules, "langchain_google_genai", None)
+    assert run.main(["--mode", "live"]) == 1
+    out, err = capsys.readouterr()
+    assert not out
+    assert expected in err
+    assert "private" not in err
+
+
+def test_default_task_limit_and_evidence(monkeypatch, capsys):
+    graph = Mock()
+    graph.invoke.return_value = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "add_numbers", "args": {"a": 2, "b": 3}, "id": "sum"}
+                ],
+            ),
+            ToolMessage(content="unrelated", name="lookup_item", tool_call_id="other"),
+            ToolMessage(content="5", name="add_numbers", tool_call_id="sum"),
+            AIMessage(content=[{"type": "text", "text": "The sum is 5."}]),
+        ]
+    }
+    monkeypatch.setattr(run, "load_live_model", lambda: "fixture-model")
+    builder = Mock(return_value=graph)
+    monkeypatch.setattr(run, "build_agent", builder)
+    assert run.main(["--mode", "live"]) == 0
+    builder.assert_called_once_with("fixture-model")
+    graph.invoke.assert_called_once_with(
+        {"messages": [{"role": "user", "content": run.SUCCESS_TASK}]},
+        config={"recursion_limit": 12},
+    )
+    assert capsys.readouterr() == ("The sum is 5.\n", "Completed tool: add_numbers\n")
+
+
+def test_real_agent_executes_requested_tool(monkeypatch, capsys):
+    # The canned messages replace the provider. LangChain dispatches the real tool.
+    model = FakeMessagesListChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "add_numbers", "args": {"a": 2, "b": 3}, "id": "sum"}
+                ],
+            ),
+            AIMessage(content="Done."),
+        ]
+    )
+    monkeypatch.setattr(type(model), "bind_tools", lambda self, tools, **kwargs: self)
+    assert run.run_success(model) == "Done."
+    assert capsys.readouterr().err == "Completed tool: add_numbers\n"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (RuntimeError("secret"), "Live run failed"),
+        (GraphRecursionError("secret"), "12-step"),
+        (ModelRateLimitError("secret"), "quota"),
+        (ModelAuthenticationError("secret"), "401"),
+        (ModelPermissionDeniedError("secret"), "403"),
+        (ModelNotFoundError("secret"), "404"),
+        (ModelInvalidRequestError("secret"), "400"),
+        (httpx.ConnectError("secret"), "connection"),
+        (httpx2.ConnectError("secret"), "connection"),
+    ],
+)
+def test_fatal_errors_are_safe(monkeypatch, capsys, failure, expected):
+    monkeypatch.setattr(run, "load_live_model", Mock(side_effect=failure))
+    assert run.main(["--mode", "live"]) == 1
+    out, err = capsys.readouterr()
+    assert not out
+    assert expected in err
+    assert "secret" not in err
+
+
+@pytest.mark.parametrize(("code", "suffix"), [(503, " (HTTP 503)"), ("secret", "")])
+def test_provider_error_displays_only_numeric_status(monkeypatch, capsys, code, suffix):
+    error = ModelAPIError("secret response body")
+    error.code = code
+    monkeypatch.setattr(run, "load_live_model", Mock(side_effect=error))
+    assert run.main(["--mode", "live"]) == 1
+    assert capsys.readouterr().err == f"Gemini reported a provider API error{suffix}.\n"

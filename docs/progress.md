@@ -41,3 +41,27 @@ Ran these checks on macOS in a temporary environment with `UV_LOCKED=true` and `
 | `uv run python -c 'from examples.toy_agent.tools import add_numbers; print(add_numbers.invoke({"a": 2, "b": 3}))'` | Printed `5` and exited successfully. |
 
 All M1.1 offline checks passed. Provider-backed check **not run**. The developer approved the local M1.1 commit on 2026-12-01. The next step ID is **M1.2**.
+
+## M1.2 · Agent builder and command-line runner
+
+Implemented on `m1/example-agent` from `164eafc`. The live success scenario uses the three M1.1 tools, a fixed task, and a 12-step recursion limit. The runner recognizes scripted success (M1.3) and the failure and slow scenarios (M1.4) before reading live settings.
+
+Added `examples/toy_agent/agent.py`, `examples/toy_agent/run.py`, and `tests/integration/test_toy_agent_runner.py`. Changed `pyproject.toml`, `uv.lock`, `.env.example`, `docs/compatibility.md`, and this progress log for the Gemini live integration.
+
+| Command or check | Observed result on macOS arm64 |
+|---|---|
+| `uv lock` and `uv sync --locked --group dev --extra live` | Resolved 87 packages. Installed the live extra in a temporary environment. |
+| Import and initialize the locked Gemini integration with an offline fixture key | Built a LangChain agent using `langchain-google-genai` 4.5.3, `google-genai` 3.6.1, and the configured Gemini model ID. |
+| `uv sync --locked --group dev` | Installed the base and development packages in a separate environment for credential-free checks. |
+| `uv run pytest -q tests/integration/test_toy_agent_runner.py` | 16 passed, including a real LangChain agent loop with a test model and the real addition tool. |
+| `uv run pytest -q` | 27 passed offline. |
+| `uv run ruff check .` and `uv run ruff format --check .` | Lint passed. All 21 files already formatted. |
+| `uv run python -m examples.toy_agent.run --mode scripted --scenario success` | Exited 2 with the M1.3 availability message. |
+
+The first provider-backed attempt failed on the developer's Mac. The original generic error did not identify the cause. On 2026-12-02, a read-only Gemini model lookup with the configured key returned HTTP 200 and advertised generation support. A separate offline check reached the Gemini generation interface with the tool declarations.
+
+The runner now distinguishes authentication, permissions, missing models, invalid requests, provider errors, and network transport errors using fixed diagnostics. After the diagnostic change, `.venv/bin/pytest -q` passed all 33 tests, `.venv/bin/ruff check .` passed, and `.venv/bin/ruff format --check .` reported 21 formatted files. The next numbered step after M1.2 review is **M1.3**.
+
+On 2026-12-02, after adding numeric HTTP status reporting, one live retry with Gemini 3.8 Flash exited 1 with **HTTP 503 (Service Unavailable)**. All 35 offline tests and both Ruff checks passed.
+
+**Provider-backed success check passed on 2026-12-02.** The developer selected `google_genai:gemini-3.5-flash-lite` and ran `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario success` on macOS. The terminal reported `Completed tool: lookup_item` followed by `Completed tool: add_numbers`. The final assistant answer identified the label for `alpha` as `Alpha` and the sum of 2 and 3 as 5.
