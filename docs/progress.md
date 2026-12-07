@@ -65,3 +65,19 @@ The runner now distinguishes authentication, permissions, missing models, invali
 On 2026-12-02, after adding numeric HTTP status reporting, one live retry with Gemini 3.8 Flash exited 1 with **HTTP 503 (Service Unavailable)**. All 35 offline tests and both Ruff checks passed.
 
 **Provider-backed success check passed on 2026-12-02.** The developer selected `google_genai:gemini-3.5-flash-lite` and ran `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario success` on macOS. The terminal reported `Completed tool: lookup_item` followed by `Completed tool: add_numbers`. The final assistant answer identified the label for `alpha` as `Alpha` and the sum of 2 and 3 as 5.
+
+## M1.3 · Offline tool-calling model
+
+Verified on 2026-12-07 on `m1/example-agent`, based on M1.2 commit `d34181d`. Added the history-driven model in `examples/toy_agent/scripted_model.py` and selected it in `examples/toy_agent/run.py` for scripted success. Both modes use the M1.2 agent builder and its real tools.
+
+Added binding and reply validation tests in `tests/unit/test_scripted_model.py` and updated `tests/integration/test_toy_agent_runner.py`. The integration checks exercise two invocations on one graph, compare each tool result with the expected value, match requests to replies, and run the CLI in a directory without provider settings. A unit test changes both replies and verifies that the final answer uses the supplied values.
+
+| Command | Observed result |
+|---|---|
+| `uv run --locked python -m examples.toy_agent.run --mode scripted --scenario success` (twice) | Both exited 0, reported lookup then addition, and printed the catalog record for `alpha` with label `Alpha` and sum 5. |
+| `uv run pytest -q` | 44 tests passed offline. |
+| `uv run ruff check .` | Passed after replacing a dictionary constructor in a new test with a literal. |
+| `uv run ruff format --check .` | All 23 files passed. |
+| `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario success` | Gemini run exited 0. It reported successful `lookup_item` and `add_numbers` calls and answered `Catalog record: Alpha` and `Sum: 5`. |
+
+All M1.3 checks passed. Next step after review is **M1.4**, covering the failure and slow scenarios and independent outcome assertions.

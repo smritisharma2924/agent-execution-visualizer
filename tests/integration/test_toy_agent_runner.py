@@ -1,5 +1,6 @@
 """Verify the example CLI without contacting a provider."""
 
+import json
 import os
 import subprocess
 import sys
@@ -32,7 +33,11 @@ ROOT = Path(__file__).resolve().parents[2]
     [
         (["--help"], 0, "--scenario"),
         ([], 2, "--mode"),
-        (["--mode", "scripted"], 2, "M1.3"),
+        (
+            ["--mode", "scripted"],
+            0,
+            'Catalog record: {"key": "alpha", "label": "Alpha"}. Sum: 5.',
+        ),
         (["--mode", "scripted", "--scenario", "failure"], 2, "M1.4"),
         (["--mode", "live", "--scenario", "slow"], 2, "M1.4"),
         (["--mode", "live"], 1, "AGENT_MODEL"),
@@ -49,6 +54,17 @@ def test_module_entry_point(tmp_path, args, status, expected):
     )
     assert result.returncode == status
     assert expected in (result.stdout if status == 0 else result.stderr)
+    if args == ["--mode", "scripted"]:
+        assert result.stderr.splitlines() == [
+            "Completed tool: lookup_item",
+            "Completed tool: add_numbers",
+        ]
+
+
+def test_scripted_binding_failure_reaches_cli(monkeypatch, capsys):
+    monkeypatch.setattr(run, "build_agent", lambda model: model.bind_tools([]))
+    assert run.main(["--mode", "scripted"]) == 1
+    assert capsys.readouterr() == ("", "Scripted mode requires the lookup_item tool.\n")
 
 
 def test_live_configuration(tmp_path, monkeypatch):
@@ -68,6 +84,41 @@ def test_live_configuration(tmp_path, monkeypatch):
     constructor.assert_called_once_with(
         model="shell-model", api_key="fixture", vertexai=False, max_retries=1
     )
+
+
+def test_scripted_agent_repeats_the_tool_sequence():
+    graph = run.build_agent(run.ScriptedModel())
+    expected_item = json.loads((ROOT / "tests/fixtures/lookup_alpha.json").read_text())
+    for _ in range(2):
+        state = graph.invoke(
+            {"messages": [{"role": "user", "content": run.SUCCESS_TASK}]},
+            config={"recursion_limit": 12},
+        )
+        _, lookup, item, addition, total, final = state["messages"]
+        assert isinstance(lookup, AIMessage) and isinstance(addition, AIMessage)
+        (lookup_call,) = lookup.tool_calls
+        (add_call,) = addition.tool_calls
+        assert (lookup_call["name"], lookup_call["args"]) == (
+            "lookup_item",
+            {"key": "alpha"},
+        )
+        assert (add_call["name"], add_call["args"]) == ("add_numbers", {"a": 2, "b": 3})
+        assert (
+            lookup_call["id"] and add_call["id"] and lookup_call["id"] != add_call["id"]
+        )
+        for reply, call in ((item, lookup_call), (total, add_call)):
+            assert isinstance(reply, ToolMessage)
+            assert (reply.tool_call_id, reply.name, reply.status) == (
+                call["id"],
+                call["name"],
+                "success",
+            )
+        assert json.loads(item.content) == expected_item
+        assert json.loads(total.content) == 5
+        assert isinstance(final, AIMessage) and not final.tool_calls
+        assert (
+            final.text == 'Catalog record: {"key": "alpha", "label": "Alpha"}. Sum: 5.'
+        )
 
 
 @pytest.mark.parametrize(

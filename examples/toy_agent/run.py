@@ -21,6 +21,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
 from .agent import build_agent
+from .scripted_model import ScriptedModel, ScriptedModelError
 
 SUCCESS_TASK = (
     "Use lookup_item to look up alpha and add_numbers to add 2 and 3. "
@@ -88,12 +89,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.scenario != "success":
         parser.error(f"The {args.scenario} scenario becomes available in M1.4.")
-    if args.mode == "scripted":
-        parser.error("Scripted success becomes available in M1.3.")
-
     try:
-        answer = run_success(load_live_model())
-    except RunnerError as exc:
+        model = ScriptedModel() if args.mode == "scripted" else load_live_model()
+        answer = run_success(model)
+    except (RunnerError, ScriptedModelError) as exc:
         print(str(exc), file=sys.stderr)
     except ModelRateLimitError:
         print(
@@ -132,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
     except GraphRecursionError:
         print("The agent reached its 12-step limit.", file=sys.stderr)
     except Exception:  # noqa: BLE001 -- Provider exceptions can contain credentials.
+        if args.mode == "scripted":
+            print(
+                "Scripted run failed. Check tool binding and messages.", file=sys.stderr
+            )
+            return 1
         print(
             "Live run failed. Check Gemini access, model availability, and network connectivity.",
             file=sys.stderr,
