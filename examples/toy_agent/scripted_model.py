@@ -1,6 +1,7 @@
-"""Offline chat model for the toy agent's success scenario."""
+"""Offline tool-calling model for the toy agent scenarios."""
 
 import json
+from typing import Literal
 from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
@@ -17,7 +18,10 @@ from pydantic import ValidationError
 
 LOOKUP = "lookup_item"
 ADD = "add_numbers"
-ARGUMENTS = {LOOKUP: {"key": "alpha"}, ADD: {"a": 2, "b": 3}}
+FAIL = "fail_demo"
+SLOW = "slow_demo"
+ARGUMENTS = {LOOKUP: {"key": "alpha"}, ADD: {"a": 2, "b": 3}, FAIL: {}, SLOW: {}}
+STEPS = {"success": (LOOKUP, ADD), "failure": (FAIL,), "slow": (SLOW,)}
 
 
 class ScriptedModelError(ValueError):
@@ -53,13 +57,16 @@ def _read_reply(request: AIMessage, reply: ToolMessage, name: str):
 class ScriptedModel(BaseChatModel):
     """Choose each action from this invocation's message history."""
 
+    scenario: Literal["success", "failure", "slow"] = "success"
+
     @property
     def _llm_type(self) -> str:
         return "toy-scripted"
 
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         available = {tool.name: tool for tool in tools if isinstance(tool, BaseTool)}
-        for name, args in ARGUMENTS.items():
+        for name in STEPS[self.scenario]:
+            args = ARGUMENTS[name]
             if name not in available:
                 raise ScriptedModelError(f"Scripted mode requires the {name} tool.")
             schema = available[name].get_input_schema()
@@ -88,13 +95,22 @@ class ScriptedModel(BaseChatModel):
             messages = messages[1:]
         match messages:
             case [HumanMessage()]:
-                response = _request(LOOKUP)
+                response = _request(STEPS[self.scenario][0])
+            case [HumanMessage(), AIMessage() as request, ToolMessage() as reply] if (
+                self.scenario == "slow"
+            ):
+                seconds = _read_reply(request, reply, SLOW)
+                if type(seconds) is not int:
+                    raise ScriptedModelError("Invalid scripted slow_demo result.")
+                response = AIMessage(
+                    content=f"Slow tool completed after {seconds} seconds."
+                )
             case [
                 HumanMessage(),
                 AIMessage() as lookup,
                 ToolMessage() as record,
                 *rest,
-            ]:
+            ] if self.scenario == "success":
                 item = _read_reply(lookup, record, LOOKUP)
                 if not isinstance(item, dict) or not all(
                     isinstance(item.get(field), str) for field in ("key", "label")
@@ -117,5 +133,7 @@ class ScriptedModel(BaseChatModel):
                             "Unexpected scripted addition history."
                         )
             case _:
-                raise ScriptedModelError("Unexpected scripted lookup history.")
+                raise ScriptedModelError(
+                    f"Unexpected scripted {self.scenario} history."
+                )
         return ChatResult(generations=[ChatGeneration(message=response)])

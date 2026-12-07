@@ -25,7 +25,7 @@ uv run --locked --extra live python -c "from langchain_openai import ChatOpenAI;
 
 The CLI, SDK, and API settings entry point read the launch directory’s `.env` at startup. Shell exports take precedence. Relative database paths resolve from the working directory. With the defaults, the API prints the same absolute path ending in `data/traces.db` as the CLI. Capture defaults to `false`; set `AGENTLAB_CAPTURE_PAYLOADS=true` to opt in. The config command shows only the database path, API origin (scheme, host, and port), and capture setting. URL credentials, paths, query strings, and fragments are omitted from that display.
 
-## Installed versions
+### Versions verified in M0.3
 
 | Group | Distribution | Version |
 |---|---|---|

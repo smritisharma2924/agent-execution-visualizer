@@ -81,3 +81,42 @@ Added binding and reply validation tests in `tests/unit/test_scripted_model.py` 
 | `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario success` | Gemini run exited 0. It reported successful `lookup_item` and `add_numbers` calls and answered `Catalog record: Alpha` and `Sum: 5`. |
 
 All M1.3 checks passed. Next step after review is **M1.4**, covering the failure and slow scenarios and independent outcome assertions.
+
+## M1.4 · Failure, interruption, and independent outcomes
+
+**M1 exit gate passed locally on macOS.** Verified the working tree on `m1/example-agent` based on `26ab650`. The shared agent builder supports scripted and live models. All three scripted scenarios ran offline through LangChain without tracing. The locked runtime propagated the exact `DemoToolError` through the graph with its default settings. Only the CLI converted it to exit 1.
+
+| Command or manual action | Observed result |
+|---|---|
+| `uv run --locked python -m examples.toy_agent.run --mode scripted --scenario success` | Completed lookup and addition, printed the `alpha` record with label `Alpha` and sum 5, and exited 0. |
+| `uv run --locked python -m examples.toy_agent.run --mode scripted --scenario failure` | Printed `DemoToolError: Demo tool failed.` and exited 1 without a final answer. |
+| `uv run --locked python -m examples.toy_agent.run --mode scripted --scenario slow`, then one Ctrl-C after `SLOW_TOOL_READY` | Printed `Interrupted.` and exited 130. The subprocess test also sent SIGINT after reading the marker and confirmed exit 130 within its three-second deadline. |
+| Same slow command, allowed to finish | Printed the ready marker, `Completed tool: slow_demo`, and a final answer reporting 10 seconds. Exited 0 after 10.79 seconds including startup. |
+| `uv run pytest -q` with uv offline and locked | 55 passed. The independent observer verified each tool's arguments and result against the catalog fixture and expected integer sum. With a correct-looking final answer, it rejected skipped addition, inputs 1 and 4, a wrong catalog record, and a wrong sum. |
+| `uv run ruff check .` and `uv run ruff format --check .` | Lint passed. All 24 files passed formatting. |
+
+**Changed files.** In `examples/toy_agent/`, `agent.py` accepts injected tools, `tools.py` defines the interruptible wait, `scripted_model.py` requests scenario-specific tools, and `run.py` selects the task and handles CLI exits. `tests/integration/test_toy_agent_runner.py` exercises both modes and interruption. `tests/integration/test_toy_agent_outcome.py` contains the test-only wrappers and independent assertions. This entry records the handoff.
+
+**Live Gemini checks.** The December 2 M1.2 run verified live success with lookup and addition. On December 8, 2026, the developer ran two more checks on macOS and shared the terminal output.
+
+| Command | Observed result |
+|---|---|
+| `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario failure` | Printed `DemoToolError: Demo tool failed.` and exited 1, confirming the intentional tool failure reached the CLI. |
+| `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario slow` | Printed `SLOW_TOOL_READY`. Ctrl-C then produced `Interrupted.` and exit 130, confirming interruption after the tool started. |
+
+All required M1 checks passed. Uninterrupted completion of the 10-second wait passed in scripted mode. The subsequent live rerun below also covered uninterrupted completion.
+
+**M1 review follow-up, December 8.** An offline model reproduced a runner bug: a final message with text and a malformed tool request printed its text and exited 0. Updated `examples/toy_agent/run.py` to return a fixed diagnostic and exit 1 for this case. The regression tests in `tests/integration/test_toy_agent_runner.py` also cover a malformed request earlier in a run that subsequently finishes successfully. The existing uninterrupted slow test now measures elapsed time with a monotonic clock. In a separate test process, bypassing the wait while keeping the reported duration at 10 triggered the assertion at 0.01 seconds. With the real wait, `uv run pytest -q` passed all 56 tests offline. `uv run ruff check .` and `uv run ruff format --check .` passed for the working tree. The three focused integration checks passed on rerun, including a recovered earlier malformed request and an uninterrupted slow invocation measured at 10.02 seconds by pytest.
+
+**Provider-backed rerun after the fixes, December 8.** Ran `uv run --locked --extra live python -m examples.toy_agent.run --mode live --scenario SCENARIO` against the configured Gemini model.
+
+| Scenario | Observed evidence | CLI exit |
+|---|---|---|
+| `success` | Both lookup and addition completed. The final response reported Alpha and 5. | 0 |
+| `failure` | The CLI printed `DemoToolError: Demo tool failed.` | 1 |
+| `slow`, uninterrupted | Saw `SLOW_TOOL_READY`, then `Completed tool: slow_demo` and a final answer. The full process including Gemini took 32.16 seconds. | 0 |
+| `slow`, interrupted | Sent one Ctrl-C after `SLOW_TOOL_READY` and observed `Interrupted.` | 130 |
+
+The malformed-final-message evidence comes from the reproducible offline integration test. All requested live checks passed.
+
+**Next step.** Review the uncommitted M1.4 changes. The next numbered step after M1 closeout is M2.1.

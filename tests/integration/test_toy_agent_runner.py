@@ -2,9 +2,12 @@
 
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -24,6 +27,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 
 from examples.toy_agent import run
+from examples.toy_agent.tools import DemoToolError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,8 +42,12 @@ ROOT = Path(__file__).resolve().parents[2]
             0,
             'Catalog record: {"key": "alpha", "label": "Alpha"}. Sum: 5.',
         ),
-        (["--mode", "scripted", "--scenario", "failure"], 2, "M1.4"),
-        (["--mode", "live", "--scenario", "slow"], 2, "M1.4"),
+        (
+            ["--mode", "scripted", "--scenario", "failure"],
+            1,
+            "DemoToolError: Demo tool failed.",
+        ),
+        (["--mode", "live", "--scenario", "slow"], 1, "AGENT_MODEL"),
         (["--mode", "live"], 1, "AGENT_MODEL"),
     ],
 )
@@ -54,6 +62,9 @@ def test_module_entry_point(tmp_path, args, status, expected):
     )
     assert result.returncode == status
     assert expected in (result.stdout if status == 0 else result.stderr)
+    if args and args[-1] == "failure":
+        assert not result.stdout
+        assert result.stderr.strip() == expected
     if args == ["--mode", "scripted"]:
         assert result.stderr.splitlines() == [
             "Completed tool: lookup_item",
@@ -65,6 +76,66 @@ def test_scripted_binding_failure_reaches_cli(monkeypatch, capsys):
     monkeypatch.setattr(run, "build_agent", lambda model: model.bind_tools([]))
     assert run.main(["--mode", "scripted"]) == 1
     assert capsys.readouterr() == ("", "Scripted mode requires the lookup_item tool.\n")
+
+
+def test_scripted_failure_escapes_agent():
+    with pytest.raises(DemoToolError) as failure:
+        run.run_scenario(run.ScriptedModel(scenario="failure"), "failure")
+    assert type(failure.value) is DemoToolError
+
+
+def test_interrupt_slow_tool_after_marker(tmp_path):
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "examples.toy_agent.run",
+            "--mode",
+            "scripted",
+            "--scenario",
+            "slow",
+        ],
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(ROOT), "PATH": os.defpath},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            assert select.select([child.stderr], [], [], 15)[0], (
+                "Timed out waiting for slow tool"
+            )
+            assert child.stderr.readline().strip() == "SLOW_TOOL_READY"
+            child.send_signal(signal.SIGINT)
+            out, err = child.communicate(timeout=3)
+            assert child.returncode == 130
+            assert not out
+            assert err.strip() == "Interrupted."
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+
+
+@pytest.mark.parametrize("scenario", ["failure", "slow"])
+def test_live_scenario_routing(monkeypatch, capsys, scenario):
+    # Stand in for Gemini but execute the scenario through the real builder.
+    monkeypatch.setattr(
+        run, "load_live_model", lambda: run.ScriptedModel(scenario=scenario)
+    )
+    previous = signal.getsignal(signal.SIGINT)
+    started = monotonic()
+    status = run.main(["--mode", "live", "--scenario", scenario])
+    elapsed = monotonic() - started
+    out, err = capsys.readouterr()
+    if scenario == "failure":
+        assert (status, out, err) == (1, "", "DemoToolError: Demo tool failed.\n")
+    else:
+        assert status == 0
+        assert elapsed >= 10, f"Slow scenario finished after only {elapsed:.2f}s"
+        assert out.strip() == "Slow tool completed after 10 seconds."
+        assert err.splitlines() == ["SLOW_TOOL_READY", "Completed tool: slow_demo"]
+        assert signal.getsignal(signal.SIGINT) == previous
 
 
 def test_live_configuration(tmp_path, monkeypatch):
@@ -169,12 +240,29 @@ def test_default_task_limit_and_evidence(monkeypatch, capsys):
     assert capsys.readouterr() == ("The sum is 5.\n", "Completed tool: add_numbers\n")
 
 
+@pytest.mark.parametrize(
+    ("scenario", "tool_name"), [("failure", "fail_demo"), ("slow", "slow_demo")]
+)
+def test_live_task_requests_tool_but_only_reports_observed_calls(
+    monkeypatch, capsys, scenario, tool_name
+):
+    graph = Mock()
+    graph.invoke.return_value = {"messages": [AIMessage(content="Finished.")]}
+    monkeypatch.setattr(run, "load_live_model", Mock())
+    monkeypatch.setattr(run, "build_agent", Mock(return_value=graph))
+    assert run.main(["--mode", "live", "--scenario", scenario]) == 0
+    task = graph.invoke.call_args.args[0]["messages"][0]["content"]
+    assert tool_name in task
+    assert capsys.readouterr() == ("Finished.\n", "")
+
+
 def test_real_agent_executes_requested_tool(monkeypatch, capsys):
     # The canned messages replace the provider. LangChain dispatches the real tool.
     model = FakeMessagesListChatModel(
         responses=[
             AIMessage(
                 content="",
+                invalid_tool_calls=[{"id": "bad", "name": "lookup_item", "args": "{"}],
                 tool_calls=[
                     {"name": "add_numbers", "args": {"a": 2, "b": 3}, "id": "sum"}
                 ],
@@ -185,6 +273,27 @@ def test_real_agent_executes_requested_tool(monkeypatch, capsys):
     monkeypatch.setattr(type(model), "bind_tools", lambda self, tools, **kwargs: self)
     assert run.run_success(model) == "Done."
     assert capsys.readouterr().err == "Completed tool: add_numbers\n"
+
+
+def test_malformed_final_tool_call_fails_even_with_text(monkeypatch, capsys):
+    model = FakeMessagesListChatModel(
+        responses=[
+            AIMessage(
+                content="I'll look that up.",
+                invalid_tool_calls=[
+                    {
+                        "id": "bad",
+                        "name": "lookup_item",
+                        "args": '{"key":"private-value',
+                    }
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(type(model), "bind_tools", lambda self, tools, **kwargs: self)
+    monkeypatch.setattr(run, "load_live_model", lambda: model)
+    assert run.main(["--mode", "live"]) == 1
+    assert capsys.readouterr() == ("", "The model returned a malformed tool request.\n")
 
 
 @pytest.mark.parametrize(

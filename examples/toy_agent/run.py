@@ -2,8 +2,10 @@
 
 import argparse
 import os
+import signal
 import sys
 from pathlib import Path
+from threading import Event
 
 import httpx
 import httpx2
@@ -22,11 +24,17 @@ from langgraph.errors import GraphRecursionError
 
 from .agent import build_agent
 from .scripted_model import ScriptedModel, ScriptedModelError
+from .tools import DemoToolError, make_slow_tool
 
 SUCCESS_TASK = (
     "Use lookup_item to look up alpha and add_numbers to add 2 and 3. "
     "Report the catalog record and the sum."
 )
+TASKS = {
+    "success": SUCCESS_TASK,
+    "failure": "Call fail_demo once to demonstrate a tool failure.",
+    "slow": "Call slow_demo once and report its result.",
+}
 
 
 class RunnerError(Exception):
@@ -56,13 +64,15 @@ def load_live_model() -> BaseChatModel:
     )
 
 
-def run_success(model: BaseChatModel) -> str:
-    state = build_agent(model).invoke(
-        {"messages": [{"role": "user", "content": SUCCESS_TASK}]},
+def _invoke(graph, task: str) -> str:
+    state = graph.invoke(
+        {"messages": [{"role": "user", "content": task}]},
         config={"recursion_limit": 12},
     )
     messages = state["messages"]
     final = messages[-1] if messages else None
+    if isinstance(final, AIMessage) and final.invalid_tool_calls:
+        raise RunnerError("The model returned a malformed tool request.")
     if not isinstance(final, AIMessage) or final.tool_calls or not final.text.strip():
         raise RunnerError("The agent finished without a final assistant answer.")
 
@@ -71,7 +81,12 @@ def run_success(model: BaseChatModel) -> str:
     for message in messages:
         if isinstance(message, AIMessage):
             for call in message.tool_calls:
-                if call.get("id") and call["name"] in {"lookup_item", "add_numbers"}:
+                if call.get("id") and call["name"] in {
+                    "lookup_item",
+                    "add_numbers",
+                    "fail_demo",
+                    "slow_demo",
+                }:
                     requested[call["id"]] = call["name"]
         elif isinstance(message, ToolMessage) and message.status == "success":
             name = requested.pop(message.tool_call_id, None)
@@ -80,18 +95,46 @@ def run_success(model: BaseChatModel) -> str:
     return final.text
 
 
+def run_success(model: BaseChatModel) -> str:
+    return run_scenario(model, "success")
+
+
+def run_scenario(model: BaseChatModel, scenario: str) -> str:
+    if scenario != "slow":
+        return _invoke(build_agent(model), TASKS[scenario])
+
+    cancelled = Event()
+    graph = build_agent(model, tools=[make_slow_tool(cancelled)])
+
+    def interrupt(signum, frame):
+        # Wake the tool worker before the main thread unwinds the agent loop.
+        cancelled.set()
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        return _invoke(graph, TASKS["slow"])
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=("scripted", "live"))
-    parser.add_argument(
-        "--scenario", default="success", choices=("success", "failure", "slow")
-    )
+    parser.add_argument("--scenario", default="success", choices=TASKS)
     args = parser.parse_args(argv)
-    if args.scenario != "success":
-        parser.error(f"The {args.scenario} scenario becomes available in M1.4.")
     try:
-        model = ScriptedModel() if args.mode == "scripted" else load_live_model()
-        answer = run_success(model)
+        model = (
+            ScriptedModel(scenario=args.scenario)
+            if args.mode == "scripted"
+            else load_live_model()
+        )
+        answer = run_scenario(model, args.scenario)
+    except DemoToolError:
+        print("DemoToolError: Demo tool failed.", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except (RunnerError, ScriptedModelError) as exc:
         print(str(exc), file=sys.stderr)
     except ModelRateLimitError:
